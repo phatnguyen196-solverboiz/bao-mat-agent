@@ -124,6 +124,57 @@ class AuditCliTests(unittest.TestCase):
         self.assertIn("--headers", result.stdout)
         self.assertIn("Một bản chụp header HTTP.", result.stdout)
 
+    def test_har_positions_exclusions_redaction_and_non_tls(self):
+        capture = json.loads((EXAMPLE / "navigation.har").read_text(encoding="utf-8"))
+        entries = capture["log"]["entries"]
+        entries[0]["request"]["url"] = "http://private-name.example.test/private-path?q=private-query"
+        entries[0]["response"]["headers"].insert(0, {"name": "Set-Cookie", "value": "private_name=private_value; Secure; HttpOnly"})
+        entries[0]["response"]["content"]["text"] = "private-body"
+        entries.insert(1, {"response": {"status": 0}})
+        (self.workspace / "visit.har").write_text(json.dumps(capture), encoding="utf-8")
+        result = self.run_cli("scan", ".", "--har", "visit.har", "--har", "visit.har", "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        run = report["coverage"]["web_http"]
+        self.assertEqual(run["files"], ["har/01/visit.har#entry-1", "har/01/visit.har#entry-3"])
+        self.assertEqual(run["har"][0]["processed"], 2)
+        self.assertEqual(sum(run["har"][0]["omitted"].values()), 1)
+        self.assertEqual(report["skipped"], {})
+        pointers = {f["rule_id"]: f["evidence_pointer"] for f in report["findings"]}
+        self.assertEqual(pointers["HTTP-023"], "/log/entries/0/response/headers/0")
+        self.assertEqual(pointers["HTTP-005"], "/log/entries/0/response/headers/3")
+        self.assertEqual(pointers["HTTP-034"], "/log/entries/2/response/headers/1")
+        self.assertTrue(all(f["line"] is None for f in report["findings"]))
+        self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_invalid_har_and_compare_leave_no_partial_output(self):
+        source = self.workspace / "bad.json"
+        source.write_text('{"private-input": true}', encoding="utf-8")
+        for args in (("scan", "--har", source), ("compare", source, source)):
+            with self.subTest(args=args):
+                result = self.run_cli(*args, "--output", "out.md")
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse((self.workspace / "out.md").exists())
+                self.assertNotIn("private-input", result.stdout + result.stderr)
+
+    def test_compare_scans_works_with_an_older_report(self):
+        args = ("scan", EXAMPLE / "app", "--headers", EXAMPLE / "headers.txt", "--format", "json")
+        before = self.run_cli(*args)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        legacy = json.loads(before.stdout)
+        legacy.pop("analyzer_version")
+        (self.workspace / "before.json").write_text(json.dumps(legacy), encoding="utf-8")
+        after = self.run_cli(*args, "--har", EXAMPLE / "navigation.har", "--output", "after.json")
+        self.assertEqual(after.returncode, 0, after.stderr)
+        result = self.run_cli("compare", "before.json", "after.json", "--format", "json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        delta = json.loads(result.stdout)
+        self.assertEqual(delta["summary"]["persistent"], len(legacy["findings"]))
+        self.assertGreater(delta["summary"]["new"], 0)
+        self.assertEqual(delta["summary"]["unassessed"], 0)
+        self.assertIsNone(delta["coverage"]["analyzer_before"])
+        self.assertEqual(delta["coverage"]["har_after"]["processed"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

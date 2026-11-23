@@ -8,7 +8,7 @@
 
 ## Phạm vi đã đọc
 
-| Nhóm kiểm tra | Tệp đã xử lý | Lỗi đọc nội dung |
+| Nhóm kiểm tra | Đầu vào đã xử lý | Lỗi đọc nội dung |
 |---|---:|---:|
 | Mã nguồn và phụ thuộc | 1 | 0 |
 | Cấu hình triển khai | 1 | 0 |

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bao-mat-agent"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Bộ agent đọc bằng chứng bảo mật web và ứng dụng"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,3 +15,6 @@ bao-mat = "baomat_agent.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "baomat_agent.__version__"}

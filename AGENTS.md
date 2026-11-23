@@ -16,6 +16,8 @@ Với dự án thật, thay hai đường dẫn ví dụ bằng đường dẫn 
 
 ## Phân việc
 
+Khi được giao HAR, chạy CLI với `--har` bên cạnh mã nguồn hoặc như đầu vào duy nhất. Chuyển cho agent HTTP phần báo cáo đã lọc cùng số entry, con trỏ bằng chứng và thống kê mục bỏ qua. Tệp HAR gốc có thể chứa nội dung phiên riêng tư. Khi được giao hai báo cáo JSON, chạy `python audit.py compare truoc.json sau.json`. Đối chiếu những thay đổi quan trọng với dữ liệu của đúng lần ghi, kể cả khi số dòng, số entry hoặc phiên bản bộ quy tắc thay đổi.
+
 Trong Codex có hỗ trợ nhiều agent, giao bốn tác vụ cho đúng tên agent trong bảng. Chạy song song trong giới hạn của phiên và giao tác vụ còn lại khi có chỗ. Chuyển cho từng agent phạm vi, danh sách hiện vật liên quan, kết quả CLI có liên quan và quy ước bằng chứng. Nếu hiện vật của một vai trò vắng mặt, yêu cầu vai trò đó nêu câu hỏi còn bỏ ngỏ cùng hiện vật cần để trả lời. Khi môi trường chỉ có một agent, thực hiện lần lượt bốn lượt đọc theo các bản giao việc, ghi đúng cách thực hiện trong báo cáo.
 
 | Agent | Phạm vi | Bản giao việc |

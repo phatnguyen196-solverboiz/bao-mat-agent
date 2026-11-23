@@ -25,13 +25,18 @@ def render(report, fmt):
     lines = ["# Báo cáo bảo mật web", "", f"**Phạm vi** · {_md(report['scope'])}", "",
              "| Điểm yếu | Điểm mạnh | Cần xác minh |", "|---:|---:|---:|",
              f"| {summary['weakness']} | {summary['strength']} | {summary['review']} |", "",
-             "## Phạm vi đã đọc", "", "| Nhóm kiểm tra | Tệp đã xử lý | Lỗi đọc nội dung |",
+             "## Phạm vi đã đọc", "", "| Nhóm kiểm tra | Đầu vào đã xử lý | Lỗi đọc nội dung |",
              "|---|---:|---:|"]
     for role, run in report["coverage"].items():
         lines.append(f"| {ROLES[role][0]} | {len(run['files'])} | {len(run['errors'])} |")
     for role, run in report["coverage"].items():
         for error in run["errors"]:
             lines.extend(["", f"- {_md(error['path'])} — {_md(error['reason'])}"])
+    for capture in report["coverage"]["web_http"].get("har", []):
+        lines.extend(["", f"**{_md(capture['path'])}** · {capture['processed']} phản hồi đã phân tích."])
+        if capture["omitted"]:
+            lines.append("")
+            lines.extend(f"- {_md(reason)} · {count} mục" for reason, count in capture["omitted"].items())
     if report["entry_limit_reached"]:
         lines.extend(["", "**Phạm vi bị giới hạn.** Đã dừng liệt kê ở 25.000 mục."])
     if report["skipped"]:
@@ -46,6 +51,8 @@ def render(report, fmt):
             lines.append("Chưa ghi nhận mục nào từ bằng chứng đã xử lý.")
         for f in selected:
             location = _md(f["path"]) + (f" · dòng {f['line']}" if f["line"] else "")
+            if "evidence_pointer" in f:
+                location += " · " + _md(f["evidence_pointer"])
             lines.extend([f"### {_md(f['rule_id'])} · {_md(f['title'])}", "",
                           f"{LEVEL[f['severity']]} · {ROLES[f['agent']][0]} · {location}", "",
                           f"- **Bằng chứng** — {_md(f['evidence'])}",

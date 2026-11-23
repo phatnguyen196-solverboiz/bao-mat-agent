@@ -4,10 +4,13 @@ import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 
+from . import __version__
 from .access_rules import analyze_access
 from .config_rules import analyze_config, analyze_headers, is_supported_workload, supports_config
+from .har_input import read_har
 from .json_input import read_json
 from .source_rules import analyze_source, supports_source
 
@@ -27,6 +30,7 @@ LIMITS = (
 EXCLUDE_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "vendor",
                 "__pycache__", ".cache", ".next", ".tox", "dist", "build", ".terraform"}
 MAX_BYTES = 2 * 1024 * 1024
+MAX_HAR_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_ENTRIES = 25_000
 MAX_INPUTS = 2_000
@@ -40,6 +44,9 @@ class InputError(ValueError):
 class Inventory:
     groups: dict = field(default_factory=lambda: {role: [] for role in ROLES})
     skipped: dict = field(default_factory=dict)
+    captures: list = field(default_factory=list)
+    header_pointers: dict[str, str] = field(default_factory=dict)
+    hsts_inapplicable: set[str] = field(default_factory=set)
     entries: int = 0
     inputs: int = 0
     bytes_read: int = 0
@@ -72,22 +79,22 @@ def local_path(value) -> Path:
     return path
 
 
-def _read(path: Path, inventory: Inventory) -> str:
+def _read(path: Path, inventory: Inventory, size_limit: int = MAX_BYTES) -> str:
     if inventory.inputs >= MAX_INPUTS:
         raise InputError("Đã đạt giới hạn số tệp đầu vào")
     try:
         info = path.lstat()
         if _link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
             raise InputError("Liên kết hoặc tệp đặc biệt")
-        if info.st_size > MAX_BYTES:
-            raise InputError("Tệp vượt 2 MiB")
+        if info.st_size > size_limit:
+            raise InputError(f"Tệp vượt {size_limit // (1024 * 1024)} MiB")
         budget = MAX_TOTAL_BYTES - inventory.bytes_read
         if info.st_size > budget:
             raise InputError("Tổng đầu vào vượt 32 MiB")
         inventory.inputs += 1
         with path.open("rb") as stream:
-            data = stream.read(min(MAX_BYTES, budget) + 1)
-        if len(data) > MAX_BYTES or len(data) > budget:
+            data = stream.read(min(size_limit, budget) + 1)
+        if len(data) > size_limit or len(data) > budget:
             raise InputError("Tệp thay đổi và vượt giới hạn đọc")
         inventory.bytes_read += len(data)
         if b"\x00" in data:
@@ -164,13 +171,16 @@ def _walk(root, excluded, inventory):
         folders[:] = keep
 
 
-def _evaluate(group):
+def _evaluate(group, inventory):
     role, items = group
     _, analyze = ROLES[role]
     completed, errors, findings = [], [], []
     for label, content in items:
         try:
-            records = analyze(label, content)
+            if role == "web_http" and label in inventory.hsts_inapplicable:
+                records = analyze_headers(label, content, hsts_applicable=False)
+            else:
+                records = analyze(label, content)
         except (ValueError, RecursionError) as exc:
             if role == "web_http":
                 raise InputError(f"Bản chụp {label} không hợp lệ. Mỗi tệp cần chứa header của đúng một phản hồi.") from None
@@ -179,14 +189,42 @@ def _evaluate(group):
             errors.append({"path": label, "reason": reason})
         else:
             completed.append(label)
-            findings.extend({"agent": role, **asdict(record)} for record in records)
+            for record in records:
+                finding = {"agent": role, **asdict(record)}
+                if role == "web_http" and label in inventory.header_pointers:
+                    pointer = inventory.header_pointers[label]
+                    finding["evidence_pointer"] = f"{pointer}/{record.line - 2}" if record.line else pointer
+                    finding["line"] = None
+                findings.append(finding)
     return role, completed, errors, findings
 
 
-def scan(target=None, headers=()):
-    if not target and not headers:
-        raise InputError("Cần thư mục, tệp nguồn hoặc ít nhất một bản chụp --headers.")
-    inventory = Inventory()
+def read_saved_report(value):
+    content = _read(local_path(value), Inventory(), MAX_TOTAL_BYTES)
+    return read_json(content)
+
+
+def _load_har(path, inventory):
+    label = f"har/{len(inventory.captures) + 1:02d}/{path.name}"
+    try:
+        archive = read_har(label, _read(path, inventory, MAX_HAR_BYTES))
+    except ValueError as exc:
+        raise InputError(f"{label} · {exc}") from None
+    available = MAX_INPUTS - len(inventory.groups["web_http"])
+    accepted = archive.responses[:available]
+    omitted = dict(archive.omitted)
+    if len(accepted) < len(archive.responses):
+        omitted["Đạt giới hạn tổng số phản hồi"] = len(archive.responses) - len(accepted)
+    inventory.captures.append({"path": label, "processed": len(accepted), "omitted": omitted})
+    inventory.groups["web_http"].extend(accepted)
+    for entry, _ in accepted:
+        index = int(entry.rsplit("#entry-", 1)[1]) - 1
+        inventory.header_pointers[entry] = f"/log/entries/{index}/response/headers"
+        if entry in archive.hsts_inapplicable:
+            inventory.hsts_inapplicable.add(entry)
+
+
+def _collect_browser_inputs(headers, hars, inventory):
     excluded = set()
     for value in headers:
         path = local_path(value)
@@ -196,6 +234,24 @@ def scan(target=None, headers=()):
         excluded.add(path)
         content = _read(path, inventory)
         inventory.groups["web_http"].append((label, content))
+    har_paths = set()
+    for value in hars:
+        path = local_path(value)
+        if path in har_paths:
+            continue
+        if path in excluded:
+            raise InputError("Một tệp được chỉ định đồng thời làm HAR và header văn bản.")
+        har_paths.add(path)
+        excluded.add(path)
+        _load_har(path, inventory)
+    return excluded
+
+
+def scan(target=None, headers=(), hars=()):
+    if not target and not headers and not hars:
+        raise InputError("Cần thư mục, tệp nguồn hoặc bản chụp qua --headers hay --har.")
+    inventory = Inventory()
+    excluded = _collect_browser_inputs(headers, hars, inventory)
     scope = "Chỉ các bản chụp HTTP"
     if target:
         root = local_path(target)
@@ -207,14 +263,20 @@ def scan(target=None, headers=()):
     results = []
     coverage = {}
     with ThreadPoolExecutor(max_workers=len(ROLES)) as pool:
-        for role, completed, errors, findings in pool.map(_evaluate, inventory.groups.items()):
+        evaluate = partial(_evaluate, inventory=inventory)
+        for role, completed, errors, findings in pool.map(evaluate, inventory.groups.items()):
             coverage[role] = {"files": completed, "errors": errors}
+            if role == "web_http" and inventory.captures:
+                coverage[role]["har"] = inventory.captures
             results.extend(findings)
     results.sort(key=lambda f: (list(STATUS).index(f["status"]), list(LEVEL).index(f["severity"]),
                                 f["path"], f["line"] or 0, f["rule_id"]))
     counts = {key: sum(f["status"] == key for f in results) for key in STATUS}
+    limitations = list(LIMITS)
+    if inventory.captures:
+        limitations.append("Bản xuất HAR có thể lược bỏ header và cookie. Số thứ tự entry chỉ định vị phản hồi trong lần ghi đó.")
     return {
-        "schema_version": 1, "scope": scope, "summary": counts, "coverage": coverage,
+        "schema_version": 1, "analyzer_version": __version__, "scope": scope, "summary": counts, "coverage": coverage,
         "skipped": inventory.skipped, "entry_limit_reached": inventory.entry_limit_reached,
-        "findings": results, "limitations": list(LIMITS),
+        "findings": results, "limitations": limitations,
     }

@@ -1,5 +1,6 @@
 """Kiểm tra cấu hình triển khai và một bản chụp header phản hồi ngoại tuyến."""
 
+import ipaddress
 import re
 from pathlib import PurePosixPath
 
@@ -257,7 +258,7 @@ def _html_csp(path: str, entries: list[tuple[int, str]], report_only: bool) -> l
     return []
 
 
-def _cookie(path: str, line: int, value: str) -> list[Finding]:
+def _cookie_flags(value: str) -> set[str] | None:
     first, *attributes = value.split(";")
     name, eq, cookie_value = first.partition("=")
     octets = r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*"
@@ -276,7 +277,20 @@ def _cookie(path: str, line: int, value: str) -> list[Finding]:
         if key in {"secure", "httponly"}:
             valid = valid and not eq
             flags.add(key)
-    if not valid:
+    return flags if valid else None
+
+
+def redact_set_cookie(value: str) -> str:
+    """Giữ cờ được phân tích hoặc một mẫu sai cú pháp, loại bỏ định danh và giá trị."""
+    flags = _cookie_flags(value)
+    if flags is None:
+        return "invalid-cookie"
+    return "; ".join(["redacted=x", *sorted(flags)])
+
+
+def _cookie(path: str, line: int, value: str) -> list[Finding]:
+    flags = _cookie_flags(value)
+    if flags is None:
         return [Finding("HTTP-020", "review", "info", "Cookie có cú pháp chưa được hỗ trợ",
                         path, line, "Dòng Set-Cookie không tách được thành một cookie và các thuộc tính hợp lệ.",
                         "Chưa thể đánh giá cờ bảo vệ trên dòng này.",
@@ -300,10 +314,169 @@ def _cookie(path: str, line: int, value: str) -> list[Finding]:
     return findings
 
 
-def analyze_headers(path: str, content: str) -> list[Finding]:
+_HTTP_ORIGIN = re.compile(
+    r"(https?)://(\[[a-f0-9:]+\]|[a-z0-9._-]+)(?::(0|[1-9][0-9]{0,4}))?", re.ASCII
+)
+_CACHE_DIRECTIVE = re.compile(
+    rf'[ \t]*({_TOKEN})[ \t]*(?:=([ \t]*(?:{_TOKEN}|"(?:[^"\\]|\\.)*"))[ \t]*)?(?:,|$)'
+)
+
+
+def _concrete_web_origin(value: str) -> bool:
+    """Nhận diện một số origin HTTP(S) ở dạng tuần tự hóa chuẩn."""
+    if len(value) > 320:
+        return False
+    match = _HTTP_ORIGIN.fullmatch(value)
+    if not match:
+        return False
+    scheme, host, port = match.groups()
+    if port and (int(port) > 65535 or (scheme, port) in {("http", "80"), ("https", "443")}):
+        return False
+    if host.startswith("["):
+        try:
+            return ipaddress.IPv6Address(host[1:-1]).compressed == host[1:-1]
+        except ValueError:
+            return False
+    labels = host.removesuffix(".").split(".")
+    if any(not label or len(label) > 63 for label in labels):
+        return False
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+        try:
+            return str(ipaddress.IPv4Address(host)) == host
+        except ValueError:
+            return False
+    return True
+
+
+def _no_store(value: str) -> bool:
+    if len(value) > 16384:
+        return False
+    position = 0
+    found = False
+    while position < len(value):
+        directive = _CACHE_DIRECTIVE.match(value, position)
+        if not directive:
+            return False
+        name, argument = directive.groups()
+        if name.lower() == "no-store" and argument is None:
+            found = True
+        position = directive.end()
+    return found
+
+
+def redact_cors_value(name: str, value: str) -> str:
+    """Chỉ giữ các loại giá trị mà bộ đọc CORS dùng, kể cả trong bản nhập HAR."""
+    name = name.lower()
+    value = value.strip(" \t")
+    if name == "access-control-allow-origin":
+        if value in {"*", "null"}:
+            return value
+        if _concrete_web_origin(value):
+            return "https://redacted.invalid"
+        return "invalid"
+    if name == "access-control-allow-credentials":
+        return "true" if value == "true" else "invalid"
+    if name == "vary":
+        if len(value) > 16384:
+            return "other"
+        fields = {part.strip(" \t").lower() for part in value.split(",")} - {""}
+        if all(_FIELD_NAME.fullmatch(field) for field in fields):
+            if "*" in fields:
+                return "*"
+            if "origin" in fields:
+                return "Origin"
+        return "other"
+    if name == "cache-control":
+        return "no-store" if _no_store(value) else "other"
+    raise ValueError("Tên header ngoài phạm vi CORS.")
+
+
+def _cors(path: str, headers: dict, status: int | None) -> list[Finding]:
+    # Fetch applies the CORS check to the response obtained after cache/proxy handling.
+    if status in {304, 407}:
+        return []
+    origins = headers.get("access-control-allow-origin", [])
+    credentials = headers.get("access-control-allow-credentials", [])
+    if not origins:
+        if not credentials:
+            return []
+        return [Finding("HTTP-030", "review", "info", "CORS thiếu khai báo origin",
+                        path, credentials[0][0], "Có Access-Control-Allow-Credentials nhưng thiếu Access-Control-Allow-Origin.",
+                        "Kiểm tra CORS sẽ chặn việc chia sẻ phản hồi này cho mã ở origin khác.",
+                        "Áp dụng cho lượt đọc qua CORS khi bản chụp chứa đủ header phản hồi.")]
+    line, raw = origins[0]
+    origin = redact_cors_value("access-control-allow-origin", raw)
+    if len(origins) != 1 or origin == "invalid":
+        return [Finding("HTTP-031", "review", "low", "Khai báo origin CORS cần đối chiếu",
+                        path, line, "Access-Control-Allow-Origin lặp hoặc giá trị ngoài dạng origin được bộ đọc hỗ trợ.",
+                        "Chưa có căn cứ để ghi nhận quyền đọc chéo origin. Trình duyệt từ chối danh sách nhiều origin.",
+                        "Bộ đọc nhận diện dấu sao, null và một số origin HTTP(S) ở dạng tuần tự hóa chuẩn.")]
+
+    include = len(credentials) == 1 and credentials[0][1] == "true"
+    findings = []
+    if credentials and not include:
+        findings.append(Finding("HTTP-032", "review", "low", "Giá trị cho phép credentials không hợp lệ",
+                                path, credentials[0][0], "Access-Control-Allow-Credentials lặp hoặc khác chữ true viết thường.",
+                                "Kiểm tra CORS với chế độ include sẽ thất bại. Ở chế độ khác, trường này được bỏ qua.",
+                                "Áp dụng cho phản hồi trong bản chụp khi trình duyệt thực hiện kiểm tra CORS."))
+    scope = "Việc đọc dữ liệu còn phụ thuộc yêu cầu thực tế, bước preflight nếu có và nội dung phản hồi."
+    if origin == "*":
+        code = "HTTP-034" if include else "HTTP-033"
+        evidence = "Access-Control-Allow-Origin là dấu sao."
+        if include:
+            evidence += " Access-Control-Allow-Credentials khai báo true."
+        findings.append(Finding(code, "review", "info", "CORS khai báo chia sẻ cho mọi origin",
+                                path, line, evidence,
+                                "Origin bất kỳ có thể đọc qua CORS khi chế độ credentials khác include. "
+                                "Ở chế độ include, trình duyệt từ chối dấu sao.",
+                                scope + " Tài nguyên có thể được chủ đích công khai."))
+        return findings
+    if origin == "null":
+        code = "HTTP-036" if include else "HTTP-035"
+        evidence = "Access-Control-Allow-Origin khai báo giá trị null."
+        impact = "Nhiều ngữ cảnh khác nhau có thể có origin được trình duyệt biểu diễn bằng null."
+        if include:
+            evidence += " Access-Control-Allow-Credentials khai báo true."
+            impact += " Phản hồi có thể được chia sẻ cho ngữ cảnh khớp origin ngay cả ở chế độ include."
+        else:
+            impact += " Việc chia sẻ qua CORS yêu cầu chế độ credentials khác include."
+        findings.append(Finding(code, "review", "medium" if include else "low",
+                                "CORS đối chiếu với origin null", path, line, evidence, impact, scope))
+        return findings
+
+    evidence = "Access-Control-Allow-Origin nêu một origin HTTP(S) cụ thể."
+    if include:
+        evidence += " Access-Control-Allow-Credentials khai báo true."
+    impact = ("Kiểm tra CORS có thể cho origin khớp chính xác đọc phản hồi ngay cả ở chế độ include."
+              if include else "Việc chia sẻ qua CORS yêu cầu origin khớp chính xác và chế độ credentials khác include.")
+    conditions = "Một bản chụp chưa xác định được origin gửi yêu cầu, danh sách được tin cậy hoặc việc phản chiếu Origin."
+    cache_controls = headers.get("cache-control", [])
+    vary = {redact_cors_value("vary", value) for _, value in headers.get("vary", [])}
+    if not any(_no_store(value) for _, value in cache_controls):
+        if "Origin" in vary:
+            evidence += " Vary có Origin."
+        elif "*" in vary:
+            evidence += " Vary có dấu sao."
+        else:
+            conditions += (" Nếu máy chủ thay đổi header theo Origin và cache tái sử dụng phản hồi, "
+                           "việc thiếu Vary theo Origin có thể khiến cache chọn nhầm biến thể.")
+    findings.append(Finding("HTTP-038" if include else "HTTP-037", "review", "info",
+                            "CORS nêu một origin cụ thể", path, line, evidence, impact, conditions))
+    return findings
+
+
+def analyze_headers(path: str, content: str, *, hsts_applicable: bool = True) -> list[Finding]:
     """Đọc trường phản hồi dạng văn bản; mỗi Set-Cookie trên một dòng riêng."""
     headers, status = _header_block(content)
-    findings = [_hsts(path, headers.get("strict-transport-security", []))]
+    hsts = headers.get("strict-transport-security", [])
+    findings = []
+    if hsts_applicable:
+        findings.append(_hsts(path, hsts))
+    elif hsts:
+        findings.append(Finding("HTTP-005", "review", "info", "HSTS nằm ngoài ngữ cảnh áp dụng",
+                                path, hsts[0][0], "Có Strict-Transport-Security, nhưng URL trong HAR dùng HTTP hoặc địa chỉ IP.",
+                                "Trình duyệt không lưu chính sách HSTS cho đích từ phản hồi này.",
+                                "HSTS chỉ ghi nhận tên miền qua kết nối HTTPS hợp lệ."))
     types = headers.get("content-type", [])
     if len(types) == 1:
         mime = types[0][1].partition(";")[0].strip(" \t").lower()
@@ -319,4 +492,5 @@ def analyze_headers(path: str, content: str) -> list[Finding]:
                                 "Áp dụng cho tài nguyên trong phản hồi và trình duyệt hỗ trợ header này."))
     for line, value in headers.get("set-cookie", []):
         findings.extend(_cookie(path, line, value))
+    findings.extend(_cors(path, headers, status))
     return findings

@@ -7,5 +7,7 @@ Bạn phụ trách HTTP và trình duyệt. Chỉ đọc bản chụp và văn b
 
 Hạn chế mỗi nhận định vào phản hồi được quan sát. Một header vắng mặt ở mẫu có thể để ngỏ cấu hình của phản hồi khác, proxy hoặc kết nối HTTPS. Phân biệt chính sách CSP có hiệu lực với chính sách chỉ dùng để ghi nhận vi phạm. Khi chỉ thấy cookie riêng lẻ, giữ mở câu hỏi về vai trò quản lý phiên của nó.
 
+Với HAR, đọc báo cáo đã lọc từ CLI. Dẫn số entry và con trỏ evidence_pointer, phân biệt chỉ số mảng với số dòng của tệp. Kiểm tra phạm vi các entry bị bỏ qua và khả năng trình duyệt lược bỏ Set-Cookie. Với CORS, nêu điều kiện khớp origin, chế độ credentials của yêu cầu và loại dữ liệu được chia sẻ nếu có bằng chứng. Trạng thái đăng nhập và việc trang khác đọc được dữ liệu riêng tư cần bằng chứng riêng.
+
 Cho mỗi kết luận, trả về loại (điểm mạnh, điểm yếu hoặc cần xác minh), hành vi quan sát, loại phản hồi, tệp và dòng, điều kiện tác động, ảnh hưởng và giới hạn. Giữ mã quy tắc nếu có. Nếu đánh giá header vắng mặt, viện dẫn tệp và dòng xác định ngữ cảnh của phản hồi.
 """
