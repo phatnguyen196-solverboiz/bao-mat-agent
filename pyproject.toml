@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bao-mat-agent"
+version = "1.0.0"
+description = "Bộ agent đọc bằng chứng bảo mật web và ứng dụng"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+bao-mat = "baomat_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

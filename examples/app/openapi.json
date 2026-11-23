@@ -1,0 +1,32 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Ghi chú cá nhân", "version": "0.1.0"},
+  "security": [{"gatewayLogin": []}],
+  "components": {
+    "securitySchemes": {
+      "gatewayLogin": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "Theo hợp đồng, cổng phía trước xác thực người dùng."
+      }
+    }
+  },
+  "paths": {
+    "/notes/{id}": {
+      "get": {
+        "summary": "Đọc ghi chú của người dùng hiện tại",
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "integer"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Nội dung ghi chú",
+            "content": {"text/html": {"schema": {"type": "string"}}}
+          },
+          "403": {"description": "Thiếu danh tính được xác thực"},
+          "404": {"description": "Không có ghi chú phù hợp"}
+        }
+      }
+    }
+  }
+}
