@@ -24,4 +24,4 @@ The first command prints a Markdown report. The second includes saved browser re
 
 Save a JSON report from each review to compare findings and input coverage with `python audit.py compare before.json after.json`. The comparison identifies missing inputs separately so a missing file does not appear as a fixed issue.
 
-See the [sample report](examples/bao-cao-mau.md), [agent assignments](AGENTS.md), and [full Vietnamese guide](GUIDE.vi.md) for supported inputs, scan limits, and report fields.
+The [English user guide](GUIDE.md) covers supported inputs, scan limits, and report fields. See also the [Vietnamese user guide](GUIDE.vi.md), [sample report](examples/bao-cao-mau.md), and [agent assignments](AGENTS.md).
